@@ -10,11 +10,17 @@ Use cross-encoder/ms-marco-MiniLM-L-6-v2 from sentence-transformers.
 
 from __future__ import annotations
 
+import numpy as np
 import weaviate
 
-from retrieval_helpers import hybrid_search
+from retrieval_helpers import hybrid_search, CLASS_NAME
+from sentence_transformers import CrossEncoder
 
 CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+# Load once at import time — avoids reloading the model on every query call,
+# which would add ~1-2 s overhead per query.
+_cross_encoder = CrossEncoder(CROSS_ENCODER_MODEL)
 
 
 def cross_encoder_rerank(query: str, candidates: list[dict], k_out: int = 5) -> list[str]:
@@ -24,17 +30,28 @@ def cross_encoder_rerank(query: str, candidates: list[dict], k_out: int = 5) -> 
     schema providing the text to score). Score each (query, candidate.text)
     pair; sort descending; return the top-`k_out` doc_id strings.
 
-    Hint:
-        from sentence_transformers import CrossEncoder
-        ce = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-        pairs = [(query, c["text"]) for c in candidates]
-        scores = ce.predict(pairs)
-        # argsort descending, take top k_out, map back to doc_id
+    Args:
+        query:      The user query string.
+        candidates: List of dicts with keys "doc_id" (str) and "text" (str).
+        k_out:      Number of top results to return after re-ranking.
+
+    Returns:
+        List of doc_id strings sorted by cross-encoder score descending,
+        length = min(k_out, len(candidates)).
     """
-    # TODO: load CrossEncoder (consider module-level for speed)
-    # TODO: build pairs, score with ce.predict, argsort descending, take top k_out
-    # TODO: return list of doc_id strings
-    raise NotImplementedError("cross_encoder_rerank is not yet implemented")
+    if not candidates:
+        return []
+
+    # Build (query, passage_text) pairs — one per candidate
+    pairs = [(query, c["text"]) for c in candidates]
+
+    # ce.predict returns a numpy array of relevance scores (higher = more relevant)
+    scores: np.ndarray = _cross_encoder.predict(pairs)
+
+    # argsort ascending, reverse for descending, take top k_out indices
+    top_indices = np.argsort(scores)[::-1][:k_out]
+
+    return [candidates[i]["doc_id"] for i in top_indices]
 
 
 def rerank_search(
@@ -52,7 +69,38 @@ def rerank_search(
 
     Return the ordered list of doc_id strings, length <= k_out.
     """
-    # TODO: stage 1: hybrid_search to get k_in candidate doc_ids
-    # TODO: resolve each doc_id back to {"doc_id": ..., "text": ...} via Weaviate query
-    # TODO: stage 3: cross_encoder_rerank(query, candidates, k_out)
-    raise NotImplementedError("rerank_search is not yet implemented")
+    # ── Stage 1: Hybrid retrieval ─────────────────────────────────────────
+    # Returns list[str] of doc_id strings, length <= k_in
+    candidate_ids: list[str] = hybrid_search(client, query, k_in, embedder, alpha=0.5)
+
+    if not candidate_ids:
+        return []
+
+    # ── Stage 2: Resolve doc_ids → {"doc_id": ..., "text": ...} ──────────
+    # Weaviate v3 API: fetch each doc by its doc_id field using BM25 field filter.
+    # CLASS_NAME = "Post" (from retrieval_helpers.py)
+    candidates: list[dict] = []
+    for doc_id in candidate_ids:
+        result = (
+            client.query
+            .get(CLASS_NAME, ["doc_id", "text"])
+            .with_where({
+                "path": ["doc_id"],
+                "operator": "Equal",
+                "valueText": doc_id,
+            })
+            .with_limit(1)
+            .do()
+        )
+        items = result.get("data", {}).get("Get", {}).get(CLASS_NAME, []) or []
+        if items:
+            candidates.append({
+                "doc_id": items[0]["doc_id"],
+                "text":   items[0]["text"],
+            })
+
+    if not candidates:
+        return []
+
+    # ── Stage 3: Cross-encoder re-ranking ────────────────────────────────
+    return cross_encoder_rerank(query, candidates, k_out)
